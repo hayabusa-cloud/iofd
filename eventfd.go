@@ -13,23 +13,18 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
-// EventFD represents a Linux eventfd file descriptor.
-// It provides an efficient inter-thread/kernel signaling mechanism.
-//
-// An eventfd maintains an unsigned 64-bit counter. Writing adds to the counter,
-// reading returns and resets it (or decrements by 1 in semaphore mode).
-//
-// EventFD is created with EFD_NONBLOCK and EFD_CLOEXEC by default.
+// EventFD is a nonblocking Linux event counter. [EventFD.Signal] adds to
+// the counter. [EventFD.Wait] consumes the entire count in normal mode
+// or one unit in semaphore mode. Share the pointer between users and
+// wait for all of them to finish before closing it.
 // Do not copy EventFD after first use.
 type EventFD struct {
 	_  noCopy
 	fd FD
 }
 
-// NewEventFD creates a new eventfd with the given initial value.
-// The eventfd is created with EFD_NONBLOCK | EFD_CLOEXEC flags.
-//
-// Returns iox.ErrWouldBlock semantics are used for non-blocking operations.
+// NewEventFD creates a nonblocking, close-on-exec counter.
+// With initval zero, [EventFD.Wait] returns iox.ErrWouldBlock until signaled.
 func NewEventFD(initval uint) (*EventFD, error) {
 	return newEventFD(initval, EFD_NONBLOCK|EFD_CLOEXEC)
 }
@@ -49,42 +44,38 @@ func newEventFD(initval uint, flags uintptr) (*EventFD, error) {
 	return &EventFD{fd: FD(fd)}, nil
 }
 
-// Fd returns the underlying file descriptor.
-// Implements PollFd interface.
+// Fd returns the borrowed descriptor number for [PollFd].
 //
 //go:nosplit
 func (e *EventFD) Fd() int {
 	return e.fd.Fd()
 }
 
-// Close closes the eventfd.
-// Implements PollCloser interface.
+// Close closes the eventfd. Finish all uses of the descriptor first.
 func (e *EventFD) Close() error {
 	return e.fd.Close()
 }
 
-// Valid reports whether the eventfd is still valid.
+// Valid reports whether the stored descriptor number is nonnegative.
+// As with [FD.Valid], the result does not keep the descriptor open.
 //
 //go:nosplit
 func (e *EventFD) Valid() bool {
 	return e.fd.Valid()
 }
 
-// Raw returns the raw file descriptor for use in tight loops.
-// The caller must ensure the EventFD remains valid while using the raw fd.
-// The returned descriptor number is borrowed and must not be closed directly.
+// Raw returns the borrowed descriptor number. Keep the handle open
+// until the last use of the number and leave closing it to the owner.
 //
 //go:nosplit
 func (e *EventFD) Raw() int32 {
 	return e.fd.Raw()
 }
 
-// Signal increments the eventfd counter by val.
-// Returns iox.ErrWouldBlock if the counter would overflow (non-blocking mode).
-//
-// The maximum value is 0xFFFFFFFFFFFFFFFE (2^64 - 2).
-// Writing would block/fail if adding val would exceed this limit.
-// On the success path, Signal does not allocate heap memory.
+// Signal adds val to the counter. A zero val is a no-op.
+// The largest permitted value is 2^64 - 2. Signal returns [ErrInvalidParam]
+// for 2^64 - 1 and iox.ErrWouldBlock if the sum would exceed the limit.
+// On success, Signal allocates no heap memory.
 func (e *EventFD) Signal(val uint64) error {
 	if val == 0 {
 		return nil
@@ -103,12 +94,10 @@ func (e *EventFD) Signal(val uint64) error {
 	return nil
 }
 
-// Wait reads and returns the eventfd counter value.
-// In normal mode, this resets the counter to zero.
-// In semaphore mode, this decrements the counter by 1.
-//
-// Returns iox.ErrWouldBlock if the counter is zero (non-blocking mode).
-// On the success path, Wait does not allocate heap memory.
+// Wait reads the counter without blocking. If it is zero, Wait returns
+// (0, iox.ErrWouldBlock). Otherwise Wait returns the count and resets it
+// to zero. In semaphore mode it returns 1 and subtracts one instead.
+// On success, Wait allocates no heap memory.
 func (e *EventFD) Wait() (uint64, error) {
 	raw := e.fd.Raw()
 	if raw < 0 {
@@ -125,11 +114,8 @@ func (e *EventFD) Wait() (uint64, error) {
 	return val, nil
 }
 
-// WaitInto reads the eventfd counter value into a caller-provided pointer.
-// Returns iox.ErrWouldBlock if the counter is zero (non-blocking mode).
-// This stores the result in caller-owned memory for hot paths.
-//
-// Postcondition: On success, *val contains the counter value.
+// WaitInto behaves like [EventFD.Wait] and stores the result in *val
+// on success. The caller must supply a non-nil pointer.
 func (e *EventFD) WaitInto(val *uint64) error {
 	raw := e.fd.Raw()
 	if raw < 0 {

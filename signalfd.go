@@ -13,29 +13,18 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
-// SignalFD represents a Linux signalfd file descriptor.
-// It provides a file descriptor for accepting signals synchronously,
-// enabling signal handling via poll/epoll/io_uring.
-//
-// SignalFD is created with SFD_NONBLOCK and SFD_CLOEXEC by default.
+// SignalFD reads pending Linux signals through a nonblocking descriptor.
+// Block the selected signals on all threads that could receive them.
+// Each successful [SignalFD.Read] returns one 128-byte [SignalInfo] record.
 // Do not copy SignalFD after first use.
-//
-// Invariants:
-//   - The caller must block the signals with sigprocmask before using signalfd.
-//   - Each Read returns exactly one SignalInfo structure (128 bytes).
 type SignalFD struct {
 	_    noCopy
 	fd   FD
 	mask SigSet
 }
 
-// SigSet represents a signal set for signalfd operations.
-// This package represents it as a 64-bit mask where bit N represents signal
-// N+1.
-//
-// Limitation: This implementation supports signals 1-64 only.
-// Real-time signals beyond SIGRTMIN+32 (signal 64) are not supported.
-// For most applications, standard signals (1-31) are sufficient.
+// SigSet represents Linux signals 1 through 64. Bit 0 represents signal 1.
+// The kernel ignores SIGKILL and SIGSTOP in a signalfd mask.
 type SigSet uint64
 
 // Signal constants matching Linux signal numbers.
@@ -142,8 +131,9 @@ var _ [signalInfoSize]byte = [unsafe.Sizeof(SignalInfo{})]byte{}
 // NewSignalFD creates a new signalfd monitoring the given signal set.
 // The signalfd is created with SFD_NONBLOCK and SFD_CLOEXEC flags.
 //
-// The caller should block the signals in the set using sigprocmask
-// before creating the signalfd to prevent default signal handling.
+// The caller must arrange to block the selected signals on the threads
+// that could otherwise receive them. NewSignalFD does not change the
+// signal mask of any thread.
 func NewSignalFD(mask SigSet) (*SignalFD, error) {
 	return newSignalFD(mask, SFD_NONBLOCK|SFD_CLOEXEC)
 }
@@ -162,30 +152,28 @@ func newSignalFD(mask SigSet, flags uintptr) (*SignalFD, error) {
 	return &SignalFD{fd: FD(fd), mask: mask}, nil
 }
 
-// Fd returns the underlying file descriptor.
-// Implements PollFd interface.
+// Fd returns the borrowed descriptor number for [PollFd].
 //
 //go:nosplit
 func (s *SignalFD) Fd() int {
 	return s.fd.Fd()
 }
 
-// Close closes the signalfd.
-// Implements PollCloser interface.
+// Close closes the signalfd. Finish all uses of the descriptor first.
 func (s *SignalFD) Close() error {
 	return s.fd.Close()
 }
 
-// Valid reports whether the signalfd is still valid.
+// Valid reports whether the stored descriptor number is nonnegative.
+// As with [FD.Valid], the result does not keep the descriptor open.
 //
 //go:nosplit
 func (s *SignalFD) Valid() bool {
 	return s.fd.Valid()
 }
 
-// Raw returns the raw file descriptor for use in tight loops.
-// The caller must ensure the SignalFD remains valid while using the raw fd.
-// The returned descriptor number is borrowed and must not be closed directly.
+// Raw returns the borrowed descriptor number. Keep the handle open
+// until the last use of the number and leave closing it to the owner.
 //
 //go:nosplit
 func (s *SignalFD) Raw() int32 {
@@ -214,11 +202,8 @@ func (s *SignalFD) Read(p []byte) (int, error) {
 	return int(n), nil
 }
 
-// ReadInto reads signal information into a caller-provided SignalInfo.
-// Returns iox.ErrWouldBlock if no signal is pending.
-// This stores the result in caller-owned memory for hot paths.
-//
-// Postcondition: On success, info contains the next pending signal.
+// ReadInto stores one pending signal in *info. It returns iox.ErrWouldBlock
+// if none are pending. The caller must supply a non-nil pointer.
 func (s *SignalFD) ReadInto(info *SignalInfo) error {
 	raw := s.fd.Raw()
 	if raw < 0 {
@@ -235,9 +220,9 @@ func (s *SignalFD) ReadInto(info *SignalInfo) error {
 	return nil
 }
 
-// SetMask updates the signal mask monitored by this signalfd.
-// Concurrency: SetMask/Mask are unsynchronized; callers must serialize concurrent access.
-// On the success path, SetMask does not allocate heap memory.
+// SetMask changes the set of signals monitored by the descriptor.
+// It leaves thread signal masks unchanged. Serialize SetMask with other
+// SetMask and [SignalFD.Mask] calls. On success, SetMask allocates no heap memory.
 func (s *SignalFD) SetMask(mask SigSet) error {
 	raw := s.fd.Raw()
 	if raw < 0 {
@@ -256,8 +241,8 @@ func (s *SignalFD) SetMask(mask SigSet) error {
 	return nil
 }
 
-// Mask returns the current signal mask.
-// Concurrency: callers must synchronize with concurrent SetMask calls.
+// Mask returns the set last supplied to [NewSignalFD] or a successful
+// [SignalFD.SetMask]. Synchronize this call with SetMask.
 func (s *SignalFD) Mask() SigSet {
 	return s.mask
 }

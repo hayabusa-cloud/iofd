@@ -20,80 +20,55 @@ type noCopy struct{}
 func (*noCopy) Lock()   {}
 func (*noCopy) Unlock() {}
 
-// FD represents one close-capable file descriptor cell.
-// It stores the raw descriptor number as an int32 and uses atomic operations
-// for Raw, Valid, and same-cell Close access.
+// FD holds a file descriptor number. Its zero value refers to descriptor 0.
+// Use [InvalidFD] for an uninitialized slot.
 //
-// An FD value is small and copyable as a Go value, but copying an open FD does
-// not duplicate kernel ownership. A copied FD contains the same descriptor
-// number in a different Go cell; closing both cells can close an unrelated
-// descriptor if the number is reused. Use Dup to create an independent
-// close-capable descriptor.
-//
-// FD does not serialize Close against in-flight operations or borrowed raw
-// descriptor users. Callers must stop and drain descriptor users before closing.
-//
-// Invariants:
-//   - A valid FD holds a non-negative value.
-//   - After Close(), the FD value becomes -1.
-//   - FD access is atomic through one addressable cell.
-//   - Close is idempotent for that same cell.
+// Share a *FD so all callers observe the same [FD.Close]. A copy keeps the
+// old number after the original closes. Closing that copy can close an
+// unrelated file if the kernel has reused the number. Use [FD.Dup] when
+// another caller needs to close a descriptor independently.
 type FD int32
 
 // InvalidFD represents an invalid file descriptor.
 const InvalidFD FD = -1
 
-// NewFD creates an FD from a raw file descriptor value.
-// The caller is responsible for ensuring fd is valid and for transferring
-// close ownership to the returned FD. If the raw descriptor is only borrowed,
-// do not call Close on the returned value.
+// NewFD wraps a valid descriptor number without duplicating it.
+// Call [FD.Close] only if the owner transferred the descriptor to you.
+// For a borrowed number, keep the owner open throughout its use.
 func NewFD(fd int) FD {
 	return FD(fd)
 }
 
-// Raw returns the underlying file descriptor number as an int32.
-// Returns -1 if the FD is invalid or closed.
-//
-// Raw is a borrowed observation only. It does not transfer ownership and the
-// returned descriptor number must not be closed independently.
-// Callers must keep the FD open while using the returned number.
+// Raw atomically loads the descriptor number, or -1 after [FD.Close].
+// Keep fd open while using the number and leave closing it to the owner.
 //
 //go:nosplit
 func (fd *FD) Raw() int32 {
 	return atomic.LoadInt32((*int32)(fd))
 }
 
-// Fd returns the file descriptor number as an int for interface compatibility.
-// Implements PollFd interface.
-//
-// The returned descriptor number is borrowed and is valid only while the FD
-// remains open.
+// Fd returns the borrowed descriptor number as an int for [PollFd].
+// Keep fd open until the last use of the number.
 //
 //go:nosplit
 func (fd *FD) Fd() int {
 	return int(fd.Raw())
 }
 
-// Valid reports whether the file descriptor is valid (non-negative).
+// Valid reports whether the stored number is nonnegative.
+// It neither checks the kernel descriptor table nor keeps fd open.
 //
 //go:nosplit
 func (fd *FD) Valid() bool {
 	return fd.Raw() >= 0
 }
 
-// Close closes the file descriptor owned by this FD cell.
-// It is safe to call Close multiple times on the same FD cell; subsequent
-// calls are no-ops.
+// Close atomically replaces the number in fd with -1 before closing the
+// descriptor. Later calls on the same variable return nil, even if the
+// first call reported an error.
 //
-// Close idempotence does not extend across copied FD values. Copying an open
-// FD copies the descriptor number, not ownership. Use Dup to create a second
-// descriptor that may be closed independently.
-//
-// Call Close only after all in-flight operations and borrowed raw descriptor
-// users are drained.
-// Returns nil if already closed.
-//
-// Postcondition: fd.Raw() == -1
+// Before calling Close, stop new operations and wait for all users of fd
+// and its borrowed number to finish. Close does not wait for them.
 func (fd *FD) Close() error {
 	// Atomically swap to -1 to prevent double-close
 	old := atomic.SwapInt32((*int32)(fd), -1)
@@ -107,16 +82,13 @@ func (fd *FD) Close() error {
 	return nil
 }
 
-// Read reads up to len(p) bytes from the file descriptor.
-// If a non-blocking read would block, Read returns (0, iox.ErrWouldBlock).
+// Read makes one attempt to read up to len(p) bytes. An empty p returns
+// (0, nil) without a system call. A nonblocking read that would block
+// returns (0, iox.ErrWouldBlock).
 //
-// On EOF (read returns 0 bytes with no error), this returns (0, nil) rather than
-// (0, io.EOF). This is intentional for low-level I/O:
-//   - For SOCK_STREAM: (0, nil) indicates peer closed the connection (EOF)
-//   - For SOCK_DGRAM/SOCK_SEQPACKET: (0, nil) indicates an empty message was
-//     received, which is NOT EOF - the peer may send more messages
-//
-// Higher-level stream abstractions should translate (0, nil) to io.EOF if needed.
+// With a nonempty p, Read preserves a successful zero count as (0, nil).
+// On a stream socket this indicates EOF. A datagram can be empty, so the
+// caller must interpret zero according to the descriptor type.
 func (fd *FD) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -132,8 +104,10 @@ func (fd *FD) Read(p []byte) (int, error) {
 	return int(n), nil
 }
 
-// Write writes up to len(p) bytes to the file descriptor.
-// If a non-blocking write would block, Write returns (0, iox.ErrWouldBlock).
+// Write makes one attempt to write p. A successful write may return
+// fewer than len(p) bytes with a nil error. An empty p returns (0, nil)
+// without a system call. A nonblocking write that would block returns
+// (0, iox.ErrWouldBlock).
 func (fd *FD) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
@@ -149,7 +123,8 @@ func (fd *FD) Write(p []byte) (int, error) {
 	return int(n), nil
 }
 
-// SetNonblock sets or clears the O_NONBLOCK flag on the file descriptor.
+// SetNonblock sets or clears O_NONBLOCK on the open file description.
+// The change applies to all duplicates.
 func (fd *FD) SetNonblock(nonblock bool) error {
 	raw := fd.Raw()
 	if raw < 0 {
@@ -174,7 +149,7 @@ func (fd *FD) SetNonblock(nonblock bool) error {
 	return nil
 }
 
-// SetCloexec sets or clears the FD_CLOEXEC flag on the file descriptor.
+// SetCloexec sets or clears FD_CLOEXEC on this descriptor alone.
 func (fd *FD) SetCloexec(cloexec bool) error {
 	raw := fd.Raw()
 	if raw < 0 {
@@ -199,16 +174,14 @@ func (fd *FD) SetCloexec(cloexec bool) error {
 	return nil
 }
 
-// Dup duplicates the file descriptor and returns a new close-capable FD.
-// The returned FD refers to the same open file description through a distinct
-// descriptor-table entry and has FD_CLOEXEC set by default.
+// Dup returns a new descriptor with FD_CLOEXEC set. It shares the file
+// offset and file status flags with fd. Close each descriptor separately.
 func (fd *FD) Dup() (FD, error) {
 	raw := fd.Raw()
 	if raw < 0 {
 		return InvalidFD, ErrClosed
 	}
 	// Use fcntl F_DUPFD_CLOEXEC for atomic dup with CLOEXEC.
-	// This is portable across all architectures and platforms.
 	newfd, errno := zcall.Syscall4(SYS_FCNTL, uintptr(raw), F_DUPFD_CLOEXEC, 0, 0)
 	if errno != 0 {
 		return InvalidFD, errFromErrno(errno)

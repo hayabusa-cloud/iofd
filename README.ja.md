@@ -3,94 +3,35 @@
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/iofd.svg)](https://pkg.go.dev/code.hybscloud.com/iofd)
 [![Benchmarks](https://github.com/hayabusa-cloud/iofd/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/iofd/actions/workflows/benchmarks.yml)
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/iofd/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/iofd)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT.svg)](LICENSE)
 
-Go言語向けUnixシステム用汎用ファイルディスクリプタ抽象化。
+Linux、Darwin、FreeBSD でファイルディスクリプタを扱う Go パッケージです。
 
-言語: [English](./README.md) | [简体中文](./README.zh-CN.md) | [Español](./README.es.md) | **日本語** | [Français](./README.fr.md)
+[English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
 ## 概要
 
-`iofd`はGoエコシステム向けに最小限のファイルディスクリプタ抽象化と特殊なLinuxハンドルを提供します。高性能I/Oシステムの標準ハンドル抽象化として機能します。
+`iofd` は、Unix のファイルディスクリプタとそのライフサイクルを管理する Go パッケージです。ファイルディスクリプタとは、プロセス内で開いているファイルやソケットなどのリソースを識別する番号です。
 
-### 主な特徴
+たとえば、イベントループでソケットへのデータの到着を監視するとします。監視中に所有者がディスクリプタを開いたままにしておくなら、イベントループは `PollFd` インターフェースの唯一のメソッド `Fd()` で番号を借りられます。元のディスクリプタを閉じた後も監視を続ける場合は、あらかじめ `FD.Dup` で作った複製をイベントループに渡します。複製は同じソケットを指し、イベントループ側で個別に閉じられます。
 
-- **ゼロオーバーヘッド**: `zcall`アセンブリによる全カーネル操作、Goのsyscallフックをバイパス
-- **ゼロアロケーションホットパス**: 固定サイズの`EventFD`、`TimerFD`、`SignalFD`成功パスではsyscall引数をスタック上に保持します
-- **特殊ハンドル**: Linux固有の`EventFD`、`TimerFD`、`PidFD`、`MemFD`、`SignalFD`
-- **クロスプラットフォームコア**: 基本`FD`操作はLinux、Darwin、FreeBSDで動作
-- **明示的所有権**: `FD`のクローズ冪等性は同じディスクリプタセルにだけ適用されます。使用中の処理を排出してから閉じ、独立したクローズ所有者には`Dup`を使います
+基本型の `FD` は、読み書きとフラグの変更にも対応しています。Linux では、イベントカウンタ、タイマー、プロセス、メモリ上のファイル、シグナルも共通の `Fd` と `Close` メソッドで扱えます。
 
 ## インストール
 
-```bash
+Go 1.27 以降を使用してください。
+
+```sh
 go get code.hybscloud.com/iofd
 ```
 
-## クイックスタート
+Linux では、モジュールのルートで `go test -timeout=120s -run '^Example' -v .` を実行すると[サンプル](example_linux_test.go)を試せます。
 
-### EventFDシグナリング
+## FD の操作
 
-```go
-efd, _ := iofd.NewEventFD(0)
-defer efd.Close()
+`NewFD` は既存のディスクリプタ番号をラップします。開いている `FD` をコピーすると、両方の変数が同じ番号を保持します。片方で閉じた後にカーネルがその番号を再利用すると、もう片方で別のファイルを閉じてしまうおそれがあります。同じハンドルを共有するには `*iofd.FD` を渡します。個別に閉じるには `Dup` で[別のディスクリプタ](https://man7.org/linux/man-pages/man2/dup.2.html)を作成します。
 
-efd.Signal(1)
-val, _ := efd.Wait() // val == 1
-```
-
-### TimerFD
-
-```go
-tfd, _ := iofd.NewTimerFD()
-defer tfd.Close()
-
-// 100msのワンショットタイマー
-tfd.ArmDuration(100*time.Millisecond, 0)
-// ... poll/epoll/io_uringで待機 ...
-count, _ := tfd.Expirations() // count == 1
-```
-
-### エラー処理
-
-```go
-_, err := efd.Wait()
-if errors.Is(err, iox.ErrWouldBlock) {
-    // ノンブロッキングでデータなし。あとで再試行
-} else if errors.Is(err, iofd.ErrClosed) {
-    // FDは閉じられています
-} else if err != nil {
-    // その他のエラー
-}
-```
-
-## API
-
-### コア型
-
-| 型 | 説明 |
-|----|------|
-| `FD` | 同一セルのアトミックライフサイクル操作を持つファイルディスクリプタセル |
-| `EventFD` | スレッド間シグナリング用Linux eventfd |
-| `TimerFD` | 高精度タイマー用Linux timerfd |
-| `PidFD` | 競合のないプロセス管理用Linux pidfd |
-| `MemFD` | 匿名メモリバックファイル用Linux memfd |
-| `MappedRegion` | ゼロコピーアクセス用メモリマップ領域 |
-| `SignalFD` | 同期シグナル処理用Linux signalfd |
-
-### インターフェース
-
-| インターフェース | メソッド | 説明 |
-|------------------|----------|------|
-| `PollFd` | `Fd() int` | ポーリング可能なファイルディスクリプタ |
-| `PollCloser` | `Fd()`, `Close()` | クローズ可能なポーリングディスクリプタ |
-| `Handle` | `Fd()`, `Close()`, `Read()`, `Write()` | 完全I/Oハンドル |
-| `Signaler` | `Signal()`, `Wait()` | シグナリング機構 |
-| `Timer` | `Arm()`, `Disarm()` | タイマーハンドル |
-
-### FD操作
-
-この関数は `O_RDWR` で開いた一時ファイルのディスクリプタ `rawFd` の所有権を引き受けます。ファイルの内容は `ab` で、最初のオフセットは 0 です。
+この関数は、読み書き用（`O_RDWR`）に開いた一時ファイルのディスクリプタ `rawFd` を引き取り、関数を抜けるときに閉じます。ファイルの内容は `ab` で、次の読み取りはオフセット 0 から始まります。
 
 ```go
 fd := iofd.NewFD(rawFd)
@@ -110,16 +51,131 @@ if err != nil {
 return dup.Write(buf[:n]) // 'b' を上書きし、ファイルの内容は "aa" になります。
 ```
 
-`rawFd` を借りている場合は、`Dup` が戻るまで元のディスクリプタを開いたままにし、使い終わったら複製だけを閉じます。
+カーネルは現在のファイル位置（オフセット）を、`fd` と `dup` が共有するオープンファイル記述に記録します。`fd` で `a` を読むと、オフセットは 2 バイト目に進みます。そこで `dup` から `a` を書き込むと `b` が上書きされます。書き込みの戻り値は `(1, nil)` で、ファイルの内容は `aa` になります。
+
+`rawFd` を借りる場合は `defer fd.Close()` を省きます。`Dup` の呼び出しも含め、`fd` を使い終えるまで元のディスクリプタを開いたままにし、`dup` だけを閉じます。詳しくは[ディスクリプタを閉じる責任](agents/close.md)を参照してください。
 
 | 操作 | 効果 |
 |-----------|------|
 | `fd.Raw()` | ディスクリプタ番号（`int32`）を借用します。この番号を使う間は `fd` を開いたままにします。 |
 | `fd.Valid()` | 保持しているディスクリプタ番号が 0 以上かどうかを返します。確認の直後に別の goroutine が `fd` を閉じることがあります。 |
-| `fd.SetNonblock(true)` | `fd` とその複製で共有する `O_NONBLOCK` を有効にします。 |
-| `fd.SetCloexec(true)` | `fd` にだけ `FD_CLOEXEC` を設定します。`Dup` は新しいディスクリプタにもこのフラグを自動で設定します。 |
+| `fd.SetNonblock(true)` | `fd` とその複製で共有するノンブロッキングフラグ（`O_NONBLOCK`）を有効にします。 |
+| `fd.SetCloexec(true)` | 新しいプログラムの実行時に閉じるフラグ（`FD_CLOEXEC`）を `fd` にだけ設定します。`Dup` は新しいディスクリプタにこのフラグを自動で設定します。 |
 
-### コンストラクタフラグ
+`Fd()` は借用する番号を `int` で返します。`Close` を呼ぶ前に、新しい操作の受け付けを停止し、借用した番号を含めてすべての利用が終わるのを待ちます。`Close` は番号をアトミックに `-1` に置き換えます。同じ変数に対する 2 回目以降の呼び出しは `nil` を返します。
+
+### 入出力の結果
+
+`FD.Read` と `FD.Write` はそれぞれ [`zcall`](https://pkg.go.dev/code.hybscloud.com/zcall) を通じて、1 回の操作につき最大 1 回のシステムコールを実行します。Go のスケジューラがシステムコールの前後に行う処理を省くため、ブロックすると他の goroutine の実行が遅れることがあります。
+
+- ストリームへの書き込みは `n < len(p)` でも成功することがあります。残りの `p[n:]` から続けます。
+- システムコールが失敗すると、バイト数 0 とエラーを返します。`EAGAIN` の場合、`iofd` は [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock) を返します。操作を保留し、ディスクリプタの準備が整ったら再試行します。`iofd.ErrClosed` はディスクリプタが閉じているか無効であることを示します。
+- 空のスライスを渡すと、どちらのメソッドもディスクリプタを確認せずに `(0, nil)` を返します。空でないバッファへの読み取りが 0 バイトの場合は、ストリームの終端や空のデータグラムの可能性があります。
+
+## Linux 固有のハンドル
+
+### イベントカウンタ
+
+作成直後の [`EventFD`](https://man7.org/linux/man-pages/man2/eventfd.2.html) はノンブロッキングです。カウンタが 0 なら `Wait` はすぐに `iox.ErrWouldBlock` を返します。イベントループでは読み取り可能になってから再試行します。ここでは同じ goroutine から `Signal` を呼びます。
+
+```go
+event, err := iofd.NewEventFD(0)
+if err != nil {
+	panic(err)
+}
+defer event.Close()
+
+wait := func() {
+	count, err := event.Wait()
+	switch err {
+	case iox.ErrWouldBlock:
+		fmt.Println("would block")
+	case nil:
+		fmt.Println(count)
+	default:
+		panic(err)
+	}
+}
+
+wait() // would block
+if err := event.Signal(3); err != nil {
+	panic(err)
+}
+wait() // 3
+wait() // would block
+```
+
+`Signal` は指定した値をカウンタに加えます。`Wait` が成功すると、合計値を返し、カウンタを 0 に戻します。`NewEventFDSemaphore` を使うと、読み取りが成功するたびに `1` を返し、カウンタを 1 減らします。
+
+### タイマー
+
+`NewTimerFD` は単調増加クロックを使います。イベントループでは `timer.Fd()` が読み取り可能になるのを待ちます。この例ではタイマーを 1 回だけ発火するように設定し、`iox.Backoff` で間隔を空けながら読み取りを再試行します。
+
+```go
+timer, err := iofd.NewTimerFD()
+if err != nil {
+	panic(err)
+}
+defer timer.Close()
+
+if err := timer.ArmDuration(100*time.Millisecond, 0); err != nil {
+	panic(err)
+}
+var retry iox.Backoff
+for {
+	count, err := timer.Expirations()
+	if iox.IsWouldBlock(err) {
+		retry.Wait()
+		continue
+	}
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(count) // 1
+	break
+}
+```
+
+周期タイマーでは 1 回の読み取りで複数回の満了が報告されることがあります。[`ArmAt`](https://man7.org/linux/man-pages/man2/timerfd_create.2.html) には、タイマーのクロックを基準とする時刻をナノ秒単位で渡します。Unix 時刻を使う場合は `NewTimerFDRealtime` で作成します。
+
+### 共有メモリ
+
+`MemFD` はサイズを設定してからマッピングします。この例では、共有マッピングに書き込んだバイト列を、ファイルオフセットを動かさずに `Pread` で読み取ります。
+
+```go
+file, err := iofd.NewMemFD("buffer")
+if err != nil {
+	panic(err)
+}
+defer file.Close()
+
+if err := file.Truncate(4096); err != nil {
+	panic(err)
+}
+region, err := file.Mmap(4096, iofd.PROT_READ|iofd.PROT_WRITE)
+if err != nil {
+	panic(err)
+}
+defer region.Unmap()
+
+copy(region.Bytes(), "hello")
+var buf [5]byte
+n, err := file.Pread(buf[:], 0)
+if err != nil {
+	panic(err)
+}
+fmt.Println(string(buf[:n])) // hello
+```
+
+`Unmap` を呼ぶ前に `MappedRegion.Bytes()` と `Ptr()` の戻り値を使い終えてください。上の `defer` はマッピングを解除してからファイルを閉じます。ディスクリプタを閉じるだけでは[マッピング](https://man7.org/linux/man-pages/man2/mmap.2.html)は残ります。
+
+### プロセスとシグナル
+
+`PidFD` は、後で PID が再利用されても元のプロセスを識別します。[`GetFD`](https://man7.org/linux/man-pages/man2/pidfd_getfd.2.html) が成功したら、呼び出し側が新しいディスクリプタを閉じます。
+
+[`SignalFD`](https://www.man7.org/linux/man-pages/man2/signalfd.2.html) を使う前に、対象のシグナルを受信し得るすべてのスレッドでそのシグナルをブロックします。`SetMask` は監視するシグナルを変更します。他の `SetMask` や `Mask` の呼び出しと重ならないようにしてください。
+
+### 作成時のフラグ
 
 | コンストラクタ | 作成時のフラグ |
 |----------------|------------------|
@@ -135,50 +191,27 @@ return dup.Write(buf[:n]) // 'b' を上書きし、ファイルの内容は "aa"
 
 `pidfd_open` はフラグに `0` を渡しても `FD_CLOEXEC` を設定します。`memfd_create` にはノンブロッキング I/O を指定するフラグがありません。
 
-### MemFDメモリマッピング
+## インターフェース
 
-```go
-// memfdを作成しサイズを設定
-mfd, _ := iofd.NewMemFD("buffer")
-mfd.Truncate(4096)
+| インターフェース | メソッド |
+|---|---|
+| `PollFd` | `Fd` |
+| `PollCloser` | `PollFd` + `Close` |
+| `Reader` | `Read` |
+| `Writer` | `Write` |
+| `ReadWriter` | `Reader` + `Writer` |
+| `Handle` | `PollCloser` + `ReadWriter` |
+| `Signaler` | `PollCloser` + `Signal`, `Wait` |
+| `Timer` | `PollCloser` + `Arm`, `Disarm` |
 
-// ゼロコピーアクセス用にマップ
-region, _ := mfd.Mmap(4096, iofd.PROT_READ|iofd.PROT_WRITE)
-data := region.Bytes()  // 共有メモリでバックされた[]byte
-copy(data, []byte("hello"))
+`EventFD`、`TimerFD`、`SignalFD` の固定長の操作は、成功時にヒープ上のメモリを確保しません。
 
-// クリーンアップ
-region.Unmap()
-mfd.Close()
-```
+## 対応プラットフォーム
 
-## アーキテクチャ
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                    アプリケーション層                     │
-├─────────────────────────────────────────────────────────┤
-│  EventFD │ TimerFD │ MemFD │ PidFD │ SignalFD │   FD   │
-├─────────────────────────────────────────────────────────┤
-│                        iofd                              │
-├─────────────────────────────────────────────────────────┤
-│                       zcall                              │
-│               (ゼロオーバーヘッドsyscall)                 │
-├─────────────────────────────────────────────────────────┤
-│                    Linuxカーネル                         │
-└─────────────────────────────────────────────────────────┘
-```
-
-## プラットフォームサポート
-
-| プラットフォーム | FDコア | EventFD | TimerFD | PidFD | MemFD | SignalFD |
-|------------------|--------|---------|---------|-------|-------|----------|
-| Linux/amd64 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Linux/arm64 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Darwin/arm64 | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| FreeBSD/amd64 | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
-
-**注意**: 特殊ハンドル（`EventFD`、`TimerFD`など）はLinux固有のカーネルプリミティブです。DarwinとFreeBSDでは、コア`FD`型のみ利用可能です。
+| プラットフォーム | 基本型 `FD` | Linux 固有のハンドル |
+|---|---|---|
+| Linux/amd64, Linux/arm64 | 対応 | 対応 |
+| Darwin/arm64, FreeBSD/amd64 | 対応 | 非対応 |
 
 ## ベンチマーク
 
@@ -186,16 +219,8 @@ Linux で `make bench` を実行すると、`-cpu=1` で各ベンチマークを
 
 リビジョンを比較するには、同じマシンでカーネルと Go のバージョンを揃え、それぞれの出力を保存して `benchstat before.txt after.txt` を実行します。`BenchmarkEventFD_SignalWait` はシグナルの送信と待機を 1 組として測定します。タイマーの満了回数を読むベンチマークでは、読み取りが完了するまでのリトライ回数を `retries/op` で示します。
 
-## 安全性に関する考慮事項
-
-- **アトミック操作**: `Raw`、`Valid`、同じ`FD`セルの`Close`はアトミックアクセスを使います。呼び出し側は`Close()`前に使用者を排出する必要があります
-- **所有権**: `Close()`は同じ`FD`セルに対してのみ冪等です。コピーされた開いた`FD`値は独立所有者ではありません
-- **クローズ順序**: 進行中の操作と借用されたrawディスクリプタ使用者を排出してから`Close()`を呼び出してください
-- **複製**: 別のクローズ可能ディスクリプタが必要な場合は`Dup()`または`PidFD.GetFD()`を使います
-- **MappedRegionのライフタイム**: `Bytes()`スライスは領域がマップされている間のみ有効
-
 ## ライセンス
 
-MIT — [LICENSE](./LICENSE)を参照。
+[MIT](LICENSE)
 
-©2025 Hayabusa Cloud Co., Ltd.
+©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
