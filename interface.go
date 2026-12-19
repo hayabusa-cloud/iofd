@@ -2,21 +2,12 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-// Package iofd provides minimal file descriptor abstractions and specialized
-// Linux handles for the Go ecosystem. It serves as the common denominator for
-// kernel resource lifecycle management.
-//
-// All kernel interactions use code.hybscloud.com/zcall exclusively,
-// bypassing Go's standard library syscall hooks for zero-overhead operation.
 package iofd
 
-// PollFd represents a pollable file descriptor.
-// Any resource that can be monitored for I/O readiness implements this interface.
+// PollFd provides a borrowed descriptor number.
 type PollFd interface {
-	// Fd returns the underlying file descriptor as an integer.
-	// The returned value is borrowed and valid only while the resource is open.
-	// It must not be closed independently.
-	// Callers must keep the resource open while using the returned value.
+	// Fd returns a number that the caller may use while the owner
+	// keeps the resource open. The caller must not close it separately.
 	Fd() int
 }
 
@@ -37,11 +28,11 @@ type Reader interface {
 	Read(p []byte) (n int, err error)
 }
 
-// Writer is an interface for writing to a file descriptor.
+// Writer writes to a file descriptor.
 type Writer interface {
-	// Write writes len(p) bytes from p.
-	// Returns the number of bytes written and any error encountered.
-	// Returns iox.ErrWouldBlock if the resource is not ready.
+	// Write returns the number of bytes written and any error.
+	// A short write can succeed. If the descriptor would block,
+	// Write returns iox.ErrWouldBlock.
 	Write(p []byte) (n int, err error)
 }
 
@@ -63,7 +54,7 @@ type Signaler interface {
 	// Signal increments the eventfd counter by the given value.
 	// Returns iox.ErrWouldBlock if the counter would overflow.
 	Signal(val uint64) error
-	// Wait reads and resets the eventfd counter.
+	// Wait reads the counter. In semaphore mode it consumes one unit.
 	// Returns iox.ErrWouldBlock if the counter is zero.
 	Wait() (uint64, error)
 }
@@ -71,8 +62,8 @@ type Signaler interface {
 // Timer is an interface for timer handles like timerfd.
 type Timer interface {
 	PollCloser
-	// Arm sets the timer to expire after the given duration.
-	// If interval is non-zero, the timer repeats with that interval.
+	// Arm sets the first delay and repeat interval in nanoseconds.
+	// A zero initial delay disarms the timer. A zero interval selects one shot.
 	Arm(initial, interval int64) error
 	// Disarm stops the timer.
 	Disarm() error

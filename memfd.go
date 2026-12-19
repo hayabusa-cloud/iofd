@@ -12,20 +12,9 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
-// MemFD represents a Linux memfd file descriptor.
-// It provides an anonymous memory-backed file that can be used for:
-//   - Inter-process communication via file descriptor passing
-//   - Memory mapping without filesystem overhead
-//   - Sealing to prevent modifications
-//
-// MemFD is created with MFD_CLOEXEC by default. memfd_create has no
-// creation-time nonblocking flag.
-// Do not copy MemFD after first use.
-//
-// Invariants:
-//   - The file exists only in memory; it has no filesystem presence.
-//   - Size starts at 0; use Truncate to set the desired size before use.
-//   - Content is zeroed on allocation.
+// MemFD is an anonymous, memory-backed file on Linux. Use [MemFD.Truncate]
+// to size the file before mapping it. To share it with another process,
+// pass the descriptor. Do not copy MemFD after first use.
 type MemFD struct {
 	_    noCopy
 	fd   FD
@@ -73,25 +62,21 @@ func newMemFD(name string, flags uintptr) (*MemFD, error) {
 	return &MemFD{fd: FD(fd), name: name}, nil
 }
 
-// Fd returns the underlying file descriptor.
-// Implements PollFd interface.
+// Fd returns the borrowed descriptor number for [PollFd].
 //
 //go:nosplit
 func (m *MemFD) Fd() int {
 	return m.fd.Fd()
 }
 
-// Close closes the memfd.
-// The memory is freed when all references (including mmaps) are released.
-// Implements PollCloser interface.
+// Close closes the memfd. Finish all uses of the descriptor first.
+// Existing mappings remain until [MappedRegion.Unmap].
 func (m *MemFD) Close() error {
 	return m.fd.Close()
 }
 
-// Raw returns the raw file descriptor for use in tight loops.
-// The caller must ensure the MemFD remains valid while using the raw fd.
-// The returned descriptor number is borrowed and must not be closed directly.
-// Callers must synchronize Close with users of the borrowed descriptor number.
+// Raw returns the borrowed descriptor number. Keep the handle open
+// until the last use of the number and leave closing it to the owner.
 //
 //go:nosplit
 func (m *MemFD) Raw() int32 {
@@ -222,14 +207,16 @@ func (m *MemFD) Seals() (uint, error) {
 	return uint(seals), nil
 }
 
-// MappedRegion represents a memory-mapped region of a MemFD.
-// The region must be unmapped with Unmap when no longer needed.
+// MappedRegion is a shared mapping of a [MemFD]. Closing the descriptor
+// leaves the mapping in place. Call [MappedRegion.Unmap] after all users
+// of the mapping have finished.
 type MappedRegion struct {
 	ptr    unsafe.Pointer
 	length uintptr
 }
 
 // Ptr returns the base pointer of the mapped region.
+// Finish using it before [MappedRegion.Unmap].
 //
 //go:nosplit
 func (r *MappedRegion) Ptr() unsafe.Pointer {
@@ -237,25 +224,21 @@ func (r *MappedRegion) Ptr() unsafe.Pointer {
 }
 
 // Len returns the length of the mapped region in bytes.
-// On 32-bit systems, regions larger than 2GB are not supported.
 //
 //go:nosplit
 func (r *MappedRegion) Len() int {
 	return int(r.length)
 }
 
-// Bytes returns the mapped region as a byte slice.
-// The returned slice is only valid while the region is mapped.
-// After Unmap returns, all previously returned slices are invalid.
-//
-// Concurrency: The caller must synchronize access to the returned slice.
-// Concurrent reads are safe; concurrent writes require external locking.
+// Bytes returns a slice backed by the mapping. Synchronize conflicting
+// accesses to the bytes. All uses of the slice and its subslices must
+// finish before [MappedRegion.Unmap].
 func (r *MappedRegion) Bytes() []byte {
 	return unsafe.Slice((*byte)(r.ptr), r.length)
 }
 
-// Unmap unmaps the memory region.
-// After this call, the region must not be accessed.
+// Unmap releases the mapping and invalidates all pointers and slices
+// into it. On failure the region retains its address and length.
 func (r *MappedRegion) Unmap() error {
 	if r.ptr == nil {
 		return nil
@@ -269,20 +252,15 @@ func (r *MappedRegion) Unmap() error {
 	return nil
 }
 
-// Mmap maps the memfd into memory for zero-copy access.
-// The mapping starts at offset 0 and spans the specified length.
-//
-// prot specifies the memory protection: PROT_READ, PROT_WRITE, or both.
-// The memfd must be sized appropriately before mapping (see Truncate).
-//
-// The returned MappedRegion must be unmapped with Unmap when done.
-// The MemFD can be closed after mapping; the region remains valid.
+// Mmap creates a shared mapping of length bytes at offset zero.
+// Size the file first with [MemFD.Truncate]. For prot, use PROT_READ,
+// PROT_WRITE or both. Release the mapping with [MappedRegion.Unmap]
+// when done, even if the descriptor has already been closed.
 func (m *MemFD) Mmap(length int, prot int) (*MappedRegion, error) {
 	return m.MmapAt(length, prot, 0)
 }
 
-// MmapAt maps the memfd into memory starting at the given offset.
-// offset must be page-aligned (typically 4096 bytes).
+// MmapAt works like [MemFD.Mmap] at a page-aligned file offset.
 func (m *MemFD) MmapAt(length int, prot int, offset int64) (*MappedRegion, error) {
 	raw := m.fd.Raw()
 	if raw < 0 {
@@ -299,7 +277,8 @@ func (m *MemFD) MmapAt(length int, prot int, offset int64) (*MappedRegion, error
 	return &MappedRegion{ptr: ptr, length: uintptr(length)}, nil
 }
 
-// Valid reports whether the memfd is still valid.
+// Valid reports whether the stored descriptor number is nonnegative.
+// As with [FD.Valid], the result does not keep the descriptor open.
 //
 //go:nosplit
 func (m *MemFD) Valid() bool {

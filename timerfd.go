@@ -53,30 +53,28 @@ func newTimerFD(clockid, flags uintptr) (*TimerFD, error) {
 	return &TimerFD{fd: FD(fd)}, nil
 }
 
-// Fd returns the underlying file descriptor.
-// Implements PollFd interface.
+// Fd returns the borrowed descriptor number for [PollFd].
 //
 //go:nosplit
 func (t *TimerFD) Fd() int {
 	return t.fd.Fd()
 }
 
-// Close closes the timerfd.
-// Implements PollCloser interface.
+// Close closes the timerfd. Finish all uses of the descriptor first.
 func (t *TimerFD) Close() error {
 	return t.fd.Close()
 }
 
-// Valid reports whether the timerfd is still valid.
+// Valid reports whether the stored descriptor number is nonnegative.
+// As with [FD.Valid], the result does not keep the descriptor open.
 //
 //go:nosplit
 func (t *TimerFD) Valid() bool {
 	return t.fd.Valid()
 }
 
-// Raw returns the raw file descriptor for use in tight loops.
-// The caller must ensure the TimerFD remains valid while using the raw fd.
-// The returned descriptor number is borrowed and must not be closed directly.
+// Raw returns the borrowed descriptor number. Keep the handle open
+// until the last use of the number and leave closing it to the owner.
 //
 //go:nosplit
 func (t *TimerFD) Raw() int32 {
@@ -118,14 +116,13 @@ func (t *TimerFD) Arm(initial, interval int64) error {
 	return nil
 }
 
-// ArmAt sets the timer to expire at an absolute time.
-// If interval is non-zero, the timer repeats with that interval (in nanoseconds).
+// ArmAt sets an absolute deadline in nanoseconds on the timer's clock.
+// Use Unix nanoseconds only with [NewTimerFDRealtime]. [NewTimerFD] uses
+// CLOCK_MONOTONIC and [NewTimerFDBoottime] uses CLOCK_BOOTTIME.
 //
-// Parameters:
-//   - deadline: absolute time for first expiration (Unix nanoseconds)
-//   - interval: interval for periodic timer in nanoseconds (0 for one-shot)
-//
-// On the success path, ArmAt does not allocate heap memory.
+// A zero deadline disarms the timer. A zero interval selects one shot.
+// A positive interval gives the repeat period in nanoseconds.
+// On success, ArmAt allocates no heap memory.
 func (t *TimerFD) ArmAt(deadline, interval int64) error {
 	raw := t.fd.Raw()
 	if raw < 0 {
@@ -163,13 +160,11 @@ func (t *TimerFD) Disarm() error {
 	return t.Arm(0, 0)
 }
 
-// Expirations reads the number of expirations since the last read.
-// Returns iox.ErrWouldBlock if no expirations have occurred (non-blocking mode).
-//
-// The returned value is the number of times the timer has expired since
-// the last successful read. For periodic timers, this may be > 1 if
-// multiple intervals elapsed before reading.
-// On the success path, Expirations does not allocate heap memory.
+// Expirations returns the number of expirations since the timer was last
+// armed or successfully read, whichever happened later. A periodic timer
+// can report several expirations in one read. If none are pending,
+// Expirations returns (0, iox.ErrWouldBlock).
+// On success, Expirations allocates no heap memory.
 func (t *TimerFD) Expirations() (uint64, error) {
 	raw := t.fd.Raw()
 	if raw < 0 {
@@ -186,11 +181,8 @@ func (t *TimerFD) Expirations() (uint64, error) {
 	return val, nil
 }
 
-// ExpirationsInto reads expiration count into a caller-provided pointer.
-// Returns iox.ErrWouldBlock if no expirations have occurred (non-blocking mode).
-// This stores the result in caller-owned memory for hot paths.
-//
-// Postcondition: On success, *count contains the expiration count.
+// ExpirationsInto behaves like [TimerFD.Expirations] and stores the result
+// in *count on success. The caller must supply a non-nil pointer.
 func (t *TimerFD) ExpirationsInto(count *uint64) error {
 	raw := t.fd.Raw()
 	if raw < 0 {

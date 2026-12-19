@@ -3,94 +3,35 @@
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/iofd.svg)](https://pkg.go.dev/code.hybscloud.com/iofd)
 [![Benchmarks](https://github.com/hayabusa-cloud/iofd/actions/workflows/benchmarks.yml/badge.svg)](https://github.com/hayabusa-cloud/iofd/actions/workflows/benchmarks.yml)
 [![Codecov](https://codecov.io/gh/hayabusa-cloud/iofd/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/iofd)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+[![License: MIT](https://img.shields.io/badge/License-MIT.svg)](LICENSE)
 
-Universal file descriptor abstractions for Unix systems in Go.
+File descriptors for Go on Linux, Darwin, and FreeBSD.
 
-Language: **English** | [简体中文](./README.zh-CN.md) | [Español](./README.es.md) | [日本語](./README.ja.md) | [Français](./README.fr.md)
+**English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
 ## Overview
 
-`iofd` provides minimal file descriptor abstractions and specialized Linux handles for the Go ecosystem. It serves as the canonical handle abstraction for high-performance I/O systems.
+`iofd` is a Go package for managing Unix file descriptors and their lifetimes. A file descriptor is a number that identifies an open file, socket, or other resource within a process.
 
-### Key Features
+Consider an event loop that watches a socket for incoming data. As long as the owner keeps the descriptor open, the loop can borrow its number through `Fd()`, the only method of `PollFd`. If the loop needs to keep watching after the original closes, pass it a duplicate created with `FD.Dup`. The duplicate refers to the same socket, and the loop can close it independently.
 
-- **Zero Overhead**: All kernel interactions via `zcall` assembly, bypassing Go's syscall hooks
-- **Zero-Allocation Hot Paths**: Fixed-size `EventFD`, `TimerFD`, and `SignalFD` success paths keep syscall arguments stack-backed
-- **Specialized Handles**: Linux-specific `EventFD`, `TimerFD`, `PidFD`, `MemFD`, `SignalFD`
-- **Cross-Platform Core**: Base `FD` operations work on Linux, Darwin, and FreeBSD
-- **Explicit Ownership**: `FD` close idempotence applies to one descriptor cell; close after users are drained and use `Dup` for an independent close owner
+The core `FD` type supports reads, writes, and flag changes. On Linux, `iofd` also provides handles for event counters, timers, processes, memory-backed files, and signals. All of these handles share the `Fd` and `Close` methods.
 
 ## Installation
 
-```bash
+Use Go 1.27 or later.
+
+```sh
 go get code.hybscloud.com/iofd
 ```
 
-## Quick Start
+Run the [examples](example_linux_test.go) on Linux with `go test -timeout=120s -run '^Example' -v .` from the module root.
 
-### EventFD Signaling
+## FD operations
 
-```go
-efd, _ := iofd.NewEventFD(0)
-defer efd.Close()
+`NewFD` wraps an existing descriptor number. Copying an open `FD` copies that number. If one copy closes it and the kernel reuses the number, closing the other copy can close an unrelated file. Pass a `*iofd.FD` to share the same handle or call `Dup` to create a [second descriptor](https://man7.org/linux/man-pages/man2/dup.2.html).
 
-efd.Signal(1)
-val, _ := efd.Wait() // val == 1
-```
-
-### TimerFD
-
-```go
-tfd, _ := iofd.NewTimerFD()
-defer tfd.Close()
-
-// One-shot timer at 100ms
-tfd.ArmDuration(100*time.Millisecond, 0)
-// ... poll/epoll/io_uring wait ...
-count, _ := tfd.Expirations() // count == 1
-```
-
-### Error Handling
-
-```go
-_, err := efd.Wait()
-if errors.Is(err, iox.ErrWouldBlock) {
-    // Non-blocking, no data available - retry later
-} else if errors.Is(err, iofd.ErrClosed) {
-    // FD was closed
-} else if err != nil {
-    // Other error
-}
-```
-
-## API
-
-### Core Types
-
-| Type | Description |
-|------|-------------|
-| `FD` | File descriptor cell with atomic same-cell lifecycle operations |
-| `EventFD` | Linux eventfd for inter-thread signaling |
-| `TimerFD` | Linux timerfd for high-resolution timers |
-| `PidFD` | Linux pidfd for race-free process management |
-| `MemFD` | Linux memfd for anonymous memory-backed files |
-| `MappedRegion` | Memory-mapped region for zero-copy access |
-| `SignalFD` | Linux signalfd for synchronous signal handling |
-
-### Interfaces
-
-| Interface | Methods | Description |
-|-----------|---------|-------------|
-| `PollFd` | `Fd() int` | Pollable file descriptor |
-| `PollCloser` | `Fd()`, `Close()` | Closeable pollable descriptor |
-| `Handle` | `Fd()`, `Close()`, `Read()`, `Write()` | Full I/O handle |
-| `Signaler` | `Signal()`, `Wait()` | Signaling mechanism |
-| `Timer` | `Arm()`, `Disarm()` | Timer handle |
-
-### FD Operations
-
-This function takes ownership of `rawFd`, a descriptor for a temporary file opened with `O_RDWR`. The file contains `ab` and its offset is 0.
+This function takes ownership of `rawFd`, a descriptor for a temporary file opened for reading and writing (`O_RDWR`). The file contains `ab`, and the next read starts at byte 0.
 
 ```go
 fd := iofd.NewFD(rawFd)
@@ -110,16 +51,131 @@ if err != nil {
 return dup.Write(buf[:n]) // Overwrites 'b', leaving "aa".
 ```
 
-With a borrowed `rawFd`, keep the original open until `Dup` returns and close only the duplicate.
+The kernel stores the current file position, or offset, in an open file description that `fd` and `dup` share. Reading `a` through `fd` advances that offset to the second byte. The write through `dup` therefore replaces `b` with `a`, returns `(1, nil)`, and leaves `aa` in the file.
+
+If you borrow `rawFd`, omit `defer fd.Close()`. Keep the original open through `Dup` and any other use of `fd`. Close only `dup`. See [who closes the descriptor](agents/close.md).
 
 | Operation | Effect |
 |-----------|------|
 | `fd.Raw()` | Returns the borrowed descriptor number (`int32`). Keep `fd` open while using it. |
 | `fd.Valid()` | Reports whether the stored descriptor number is nonnegative. Another goroutine can close `fd` immediately afterward. |
-| `fd.SetNonblock(true)` | Sets `O_NONBLOCK` for `fd` and its duplicates. |
-| `fd.SetCloexec(true)` | Sets `FD_CLOEXEC` on `fd` alone. `Dup` sets it on the new descriptor automatically. |
+| `fd.SetNonblock(true)` | Sets the nonblocking flag (`O_NONBLOCK`) for `fd` and its duplicates. |
+| `fd.SetCloexec(true)` | Sets the close-on-exec flag (`FD_CLOEXEC`) on `fd` alone. `Dup` sets it on the new descriptor automatically. |
 
-### Constructor Flags
+`Fd()` returns the borrowed number as an `int`. Before `Close`, stop new work and wait for every operation and borrower to finish. `Close` atomically replaces the number with `-1`. Repeated calls on the same variable return `nil`.
+
+### I/O results
+
+`FD.Read` and `FD.Write` make at most one system call through [`zcall`](https://pkg.go.dev/code.hybscloud.com/zcall). These calls bypass Go’s syscall scheduling hooks, so a blocking call can delay other goroutines.
+
+- A short stream write can succeed with `n < len(p)`. Continue with `p[n:]`.
+- A failed system call returns zero bytes and an error. For `EAGAIN`, `iofd` returns [`iox.ErrWouldBlock`](https://pkg.go.dev/code.hybscloud.com/iox#ErrWouldBlock). Keep the pending work and retry on readiness. `iofd.ErrClosed` signals a closed or invalid descriptor.
+- With an empty slice, both methods return `(0, nil)` without checking the descriptor. With a nonempty buffer, a zero-byte read can mean EOF on a stream or an empty datagram.
+
+## Linux handles
+
+### Event counters
+
+A new [`EventFD`](https://man7.org/linux/man-pages/man2/eventfd.2.html) is nonblocking. If the counter is zero, `Wait` returns `iox.ErrWouldBlock` immediately. In an event loop, retry when the descriptor is readable. Here the same goroutine calls `Signal`.
+
+```go
+event, err := iofd.NewEventFD(0)
+if err != nil {
+	panic(err)
+}
+defer event.Close()
+
+wait := func() {
+	count, err := event.Wait()
+	switch err {
+	case iox.ErrWouldBlock:
+		fmt.Println("would block")
+	case nil:
+		fmt.Println(count)
+	default:
+		panic(err)
+	}
+}
+
+wait() // would block
+if err := event.Signal(3); err != nil {
+	panic(err)
+}
+wait() // 3
+wait() // would block
+```
+
+`Signal` adds to the counter. A successful `Wait` reads the total and resets it to zero. With `NewEventFDSemaphore`, each successful read returns `1` and subtracts one.
+
+### Timers
+
+`NewTimerFD` uses the monotonic clock. In an event loop, watch `timer.Fd()` for readability. This standalone example uses `iox.Backoff` to space retries until the one-shot timer expires.
+
+```go
+timer, err := iofd.NewTimerFD()
+if err != nil {
+	panic(err)
+}
+defer timer.Close()
+
+if err := timer.ArmDuration(100*time.Millisecond, 0); err != nil {
+	panic(err)
+}
+var retry iox.Backoff
+for {
+	count, err := timer.Expirations()
+	if iox.IsWouldBlock(err) {
+		retry.Wait()
+		continue
+	}
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(count) // 1
+	break
+}
+```
+
+A periodic timer can report multiple expirations in one read. [`ArmAt`](https://man7.org/linux/man-pages/man2/timerfd_create.2.html) takes nanoseconds on the timer’s clock. Use `NewTimerFDRealtime` for Unix timestamps.
+
+### Shared memory
+
+Size a `MemFD` before mapping it. Here `Pread` sees the bytes written through the shared mapping without moving the file offset.
+
+```go
+file, err := iofd.NewMemFD("buffer")
+if err != nil {
+	panic(err)
+}
+defer file.Close()
+
+if err := file.Truncate(4096); err != nil {
+	panic(err)
+}
+region, err := file.Mmap(4096, iofd.PROT_READ|iofd.PROT_WRITE)
+if err != nil {
+	panic(err)
+}
+defer region.Unmap()
+
+copy(region.Bytes(), "hello")
+var buf [5]byte
+n, err := file.Pread(buf[:], 0)
+if err != nil {
+	panic(err)
+}
+fmt.Println(string(buf[:n])) // hello
+```
+
+Finish all uses of `MappedRegion.Bytes()` and `Ptr()` before `Unmap`. The two `defer` statements release the mapping first, then close the file. Closing the descriptor alone leaves the [mapping](https://man7.org/linux/man-pages/man2/mmap.2.html) in place.
+
+### Processes and signals
+
+A `PidFD` identifies one process even if its PID is later reused. A successful [`GetFD`](https://man7.org/linux/man-pages/man2/pidfd_getfd.2.html) gives the caller a new descriptor to close.
+
+Before using [`SignalFD`](https://www.man7.org/linux/man-pages/man2/signalfd.2.html), block the selected signals on threads that could receive them. `SetMask` changes which signals the descriptor monitors. Serialize it with other `SetMask` and `Mask` calls.
+
+### Constructor flags
 
 | Constructor | Creation flags |
 |-------------|---------------|
@@ -135,50 +191,27 @@ With a borrowed `rawFd`, keep the original open until `Dup` returns and close on
 
 `pidfd_open` sets `FD_CLOEXEC` even when its flags argument is `0`. `memfd_create` has no flag for nonblocking I/O.
 
-### MemFD Memory Mapping
+## Interfaces
 
-```go
-// Create memfd and set size
-mfd, _ := iofd.NewMemFD("buffer")
-mfd.Truncate(4096)
+| Interface | Methods |
+|---|---|
+| `PollFd` | `Fd` |
+| `PollCloser` | `PollFd` + `Close` |
+| `Reader` | `Read` |
+| `Writer` | `Write` |
+| `ReadWriter` | `Reader` + `Writer` |
+| `Handle` | `PollCloser` + `ReadWriter` |
+| `Signaler` | `PollCloser` + `Signal`, `Wait` |
+| `Timer` | `PollCloser` + `Arm`, `Disarm` |
 
-// Map for zero-copy access
-region, _ := mfd.Mmap(4096, iofd.PROT_READ|iofd.PROT_WRITE)
-data := region.Bytes()  // []byte backed by shared memory
-copy(data, []byte("hello"))
+The fixed-size operations on `EventFD`, `TimerFD`, and `SignalFD` allocate no heap memory on success.
 
-// Cleanup
-region.Unmap()
-mfd.Close()
-```
+## Platform support
 
-## Architecture
-
-```
-┌─────────────────────────────────────────────────────────┐
-│                   Application Layer                      │
-├─────────────────────────────────────────────────────────┤
-│  EventFD │ TimerFD │ MemFD │ PidFD │ SignalFD │   FD   │
-├─────────────────────────────────────────────────────────┤
-│                        iofd                              │
-├─────────────────────────────────────────────────────────┤
-│                       zcall                              │
-│                (zero-overhead syscalls)                  │
-├─────────────────────────────────────────────────────────┤
-│                   Linux Kernel                           │
-└─────────────────────────────────────────────────────────┘
-```
-
-## Platform Support
-
-| Platform | FD Core | EventFD | TimerFD | PidFD | MemFD | SignalFD |
-|----------|---------|---------|---------|-------|-------|----------|
-| Linux/amd64 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Linux/arm64 | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Darwin/arm64 | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| FreeBSD/amd64 | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
-
-**Note**: Specialized handles (`EventFD`, `TimerFD`, etc.) are Linux-specific kernel primitives. On Darwin and FreeBSD, only the core `FD` type is available.
+| Platform | Core `FD` | Linux handles |
+|---|---|---|
+| Linux/amd64, Linux/arm64 | Yes | Yes |
+| Darwin/arm64, FreeBSD/amd64 | Yes | No |
 
 ## Benchmarks
 
@@ -186,16 +219,8 @@ On Linux, `make bench` runs ten 200 ms samples per benchmark with `-cpu=1` and r
 
 To compare revisions, save the output from each on the same machine with the same kernel and Go version, then run `benchstat before.txt after.txt`. `BenchmarkEventFD_SignalWait` times one signal/wait pair. The timer expiration benchmarks report `retries/op` per completed read.
 
-## Safety Considerations
-
-- **Atomic Operations**: `Raw`, `Valid`, and same-cell `Close` use atomic access; callers still drain users before `Close()`
-- **Ownership**: `Close()` is idempotent for the same `FD` cell; copied open `FD` values are not independent owners
-- **Close Ordering**: Call `Close()` only after in-flight operations and borrowed raw descriptor users are drained
-- **Duplication**: Use `Dup()` or `PidFD.GetFD()` when another closeable descriptor is required
-- **MappedRegion Lifetime**: `Bytes()` slice is only valid while the region is mapped
-
 ## License
 
-MIT — see [LICENSE](./LICENSE).
+[MIT](LICENSE)
 
-©2025 Hayabusa Cloud Co., Ltd.
+©2025 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

@@ -10,17 +10,9 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
-// PidFD represents a Linux pidfd file descriptor.
-// It provides a stable handle to a process that avoids PID reuse races.
-//
-// A pidfd becomes readable when the process terminates, making it
-// suitable for polling via epoll and io_uring.
-// pidfd_open sets close-on-exec on returned pidfds.
+// PidFD identifies one Linux process, even if its numeric PID is later
+// reused. The descriptor becomes readable when the process exits.
 // Do not copy PidFD after first use.
-//
-// Invariants:
-//   - The pidfd refers to a specific process instance, not just a PID.
-//   - After the process exits, the pidfd remains valid for signal/wait operations.
 type PidFD struct {
 	_   noCopy
 	fd  FD
@@ -52,24 +44,20 @@ func newPidFD(pid int, flags uintptr) (*PidFD, error) {
 	return &PidFD{fd: FD(fd), pid: pid}, nil
 }
 
-// Fd returns the underlying file descriptor.
-// Implements PollFd interface.
+// Fd returns the borrowed descriptor number for [PollFd].
 //
 //go:nosplit
 func (p *PidFD) Fd() int {
 	return p.fd.Fd()
 }
 
-// Close closes the pidfd.
-// Implements PollCloser interface.
+// Close closes the pidfd. Finish all uses of the descriptor first.
 func (p *PidFD) Close() error {
 	return p.fd.Close()
 }
 
-// Raw returns the raw file descriptor for use in tight loops.
-// The caller must ensure the PidFD remains valid while using the raw fd.
-// The returned descriptor number is borrowed and must not be closed directly.
-// Callers must synchronize Close with users of the borrowed descriptor number.
+// Raw returns the borrowed descriptor number. Keep the handle open
+// until the last use of the number and leave closing it to the owner.
 //
 //go:nosplit
 func (p *PidFD) Raw() int32 {
@@ -100,15 +88,10 @@ func (p *PidFD) SendSignal(sig int) error {
 	return nil
 }
 
-// GetFD duplicates a file descriptor from the target process.
-// targetFD is the file descriptor number in the target process.
-//
-// This operation requires appropriate privileges (CAP_SYS_PTRACE or
-// being in the same user namespace with PTRACE_MODE_ATTACH_REALCREDS).
-//
-// Returns a new close-capable FD in the current process that refers to the same
-// open file description as targetFD in the target process. The returned FD has
-// close-on-exec set by the kernel.
+// GetFD duplicates targetFD from the target process into the caller's
+// process. Linux checks permission using PTRACE_MODE_ATTACH_REALCREDS.
+// The caller owns the new close-on-exec descriptor. It shares the open
+// file description with targetFD, as with [FD.Dup].
 func (p *PidFD) GetFD(targetFD int) (FD, error) {
 	raw := p.fd.Raw()
 	if raw < 0 {
@@ -121,7 +104,8 @@ func (p *PidFD) GetFD(targetFD int) (FD, error) {
 	return FD(newfd), nil
 }
 
-// Valid reports whether the pidfd is still valid.
+// Valid reports whether the stored descriptor number is nonnegative.
+// As with [FD.Valid], the result does not keep the descriptor open.
 //
 //go:nosplit
 func (p *PidFD) Valid() bool {
